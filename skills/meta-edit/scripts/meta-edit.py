@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# meta-edit v1.52 — Edit existing 1C metadata object XML
+# meta-edit v1.77 — Edit existing 1C metadata object XML
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -10,6 +10,42 @@ import subprocess
 import sys
 import uuid
 from lxml import etree
+
+# --- Булевы флаги DSL: прощающий ввод ---
+# Флаг строкой или числом — однозначная ошибка автора JSON: true|да|истина|1 / false|нет|ложь|0 (без
+# регистра; 1/0 — и числом) приводим к bool молча. Иное — ошибка без записи: молчаливое «false» из «yes»
+# хуже отказа. Без общего читателя порты расходились: PS (-eq) принимал "false", py (is) — нет.
+def to_dsl_bool(value, key, default):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        t = value.strip().lower()
+        if t in ('true', 'да', 'истина', '1'):
+            return True
+        if t in ('false', 'нет', 'ложь', '0'):
+            return False
+    elif isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+    shown = f'"{value}"' if isinstance(value, str) else f"{value}"
+    print(f"[ERROR] {key} = {shown}: expected true or false", file=sys.stderr)
+    sys.exit(1)
+
+
+def get_dsl_bool(obj, keys, default):
+    """Первый найденный ключ из keys (синонимы, без регистра) → to_dsl_bool; не dict / нет ключа → default."""
+    if not isinstance(obj, dict):
+        return default
+    for k in keys:
+        for actual in obj:
+            if isinstance(actual, str) and actual.lower() == k.lower():
+                return to_dsl_bool(obj[actual], k, default)
+    return default
+
 
 # Регистронезависимый ввод — паритет с PS1: в PowerShell имена параметров и [ValidateSet]
 # регистр не различают, в argparse совпадение точное.
@@ -182,15 +218,19 @@ def _sg_find_v8project(start_dir):
 
 def _sg_get_edit_mode(cfg_dir):
     try:
-        pj = _sg_find_v8project(os.getcwd()) or _sg_find_v8project(cfg_dir)
+        pj = _sg_find_v8project(os.getcwd()) or _sg_find_v8project(os.path.abspath(cfg_dir))
         if not pj:
             return "deny"
         proj = json.loads(open(pj, encoding="utf-8-sig").read())
-        cfg_full = os.path.normcase(os.path.abspath(cfg_dir)).rstrip("\\/")
+        # configSrc — от каталога .v8-project.json, а не от рабочего каталога: иначе из подкаталога
+        # проекта база не сопоставляется и берётся правило проекта. Пути — настоящие (realpath):
+        # на macOS /var — ссылка на /private/var, и getcwd с путём аргумента иначе не совпадут.
+        proj_dir = os.path.dirname(pj)
+        cfg_full = os.path.normcase(os.path.realpath(cfg_dir)).rstrip("\\/")
         for db in proj.get("databases", []):
             src = db.get("configSrc")
             if src:
-                src_full = os.path.normcase(os.path.abspath(src)).rstrip("\\/")
+                src_full = os.path.normcase(os.path.realpath(os.path.join(proj_dir, src))).rstrip("\\/")
                 if cfg_full == src_full or cfg_full.startswith(src_full + os.sep):
                     if db.get("editingAllowedCheck"):
                         return db["editingAllowedCheck"]
@@ -376,6 +416,15 @@ def die(msg):
     sys.exit(1)
 
 
+# Побочные файлы (таблица внешнего источника, модуль команды, предопределённые) пишутся после
+# основного XML: отказ посреди определения не оставляет на диске ни одного изменения.
+pending_writes = {}
+
+
+def exists_pending_or_file(path):
+    return path in pending_writes or os.path.exists(path)
+
+
 def localname(el):
     return etree.QName(el.tag).localname
 
@@ -415,7 +464,7 @@ enum_value_aliases = {
     # DefaultPresentation
     'ВВидеНаименования': 'AsDescription', 'ВВидеКода': 'AsCode',
     # FillChecking
-    'НеПроверять': 'DontCheck', 'Ошибка': 'ShowError', 'Предупреждение': 'ShowWarning',
+    'НеПроверять': 'DontCheck', 'Ошибка': 'ShowError',
     # Indexing
     'НеИндексировать': 'DontIndex', 'Индексировать': 'Index',
     'ИндексироватьСДопУпорядочиванием': 'IndexWithAdditionalOrder',
@@ -428,12 +477,16 @@ valid_enum_values = {
     'RegisterType': ['Balance', 'Turnovers'],
     'WriteMode': ['Independent', 'RecorderSubordinate'],
     'InformationRegisterPeriodicity': ['Nonperiodical', 'Second', 'Day', 'Month', 'Quarter', 'Year', 'RecorderPosition'],
-    'DependenceOnCalculationTypes': ['DontUse', 'OnActionPeriod'],
+    'DependenceOnCalculationTypes': ['DontUse', 'OnActionPeriod', 'OnRegistrationPeriod'],
     # AutomaticAndManaged — только у внешнего источника данных и его таблиц.
     'DataLockControlMode': ['Automatic', 'Managed', 'AutomaticAndManaged'],
     'FullTextSearch': ['Use', 'DontUse'],
     'DataHistory': ['Use', 'DontUse'],
     'DefaultPresentation': ['AsDescription', 'AsCode'],
+    # Уточнение по виду объекта («Вид.Свойство») — проверяется раньше общего списка. AsNumber
+    # («в виде номера») есть только у задачи: у справочника и прочих платформа его отвергает
+    # («Неверное значение перечисления», 8.3.24 и 8.5.1).
+    'Task.DefaultPresentation': ['AsDescription', 'AsNumber'],
     'Posting': ['Allow', 'Deny'],
     'RealTimePosting': ['Allow', 'Deny'],
     'EditType': ['InDialog', 'InList', 'BothWays'],
@@ -443,20 +496,70 @@ valid_enum_values = {
     'NumberType': ['String', 'Number'],
     'NumberAllowedLength': ['Variable', 'Fixed'],
     'RegisterRecordsDeletion': ['AutoDelete', 'AutoDeleteOnUnpost', 'AutoDeleteOff'],
-    'RegisterRecordsWritingOnPost': ['WriteModified', 'WriteSelected', 'WriteAll'],
+    'RegisterRecordsWritingOnPost': ['WriteModified', 'WriteSelected'],
     'ReturnValuesReuse': ['DontUse', 'DuringRequest', 'DuringSession'],
     'ReuseSessions': ['DontUse', 'Use', 'AutoUse'],
-    'FillChecking': ['DontCheck', 'ShowError', 'ShowWarning'],
+    'FillChecking': ['DontCheck', 'ShowError'],
     'Indexing': ['DontIndex', 'Index', 'IndexWithAdditionalOrder'],
+    # Значения — по XSD платформы; не встреченные в выгрузках БП/УНФ/ERP подтверждены загрузкой и
+    # выгрузкой на 8.3.24 и 8.5.1. Имя с разным смыслом у разных владельцев — только ключом «Контекст.Свойство».
+    'ChoiceFoldersAndItems': ['Items', 'Folders', 'FoldersAndItems'],
+    'NumberPeriodicity': ['Nonperiodical', 'Year', 'Quarter', 'Month', 'Day'],
+    'ParameterUseMode': ['Single', 'Multiple'],
+    'Representation': ['Auto', 'Text', 'Picture', 'PictureAndText'],
+    'OnMainServerUnavalableBehavior': ['Auto', 'MakeDisable', 'DontChangeBehavior'],
+    'FormType': ['Managed', 'Ordinary'],
+    'MoveBoundaryOnPosting': ['DontMove', 'Move'],
+    'SequenceFilling': ['AutoFill', 'AutoFillOff'],
+    'TaskNumberAutoPrefix': ['BusinessProcessNumber', 'DontUse'],
+    'AutoUse': ['DontUse', 'Use'],
+    'DataSeparation': ['DontUse', 'Separate'],
+    'UsersSeparation': ['DontUse', 'Separate'],
+    'AuthenticationSeparation': ['DontUse', 'Separate'],
+    'ConfigurationExtensionsSeparation': ['DontUse', 'Separate'],
+    'SeparatedDataUse': ['Independently', 'IndependentlyAndSimultaneously'],
+    'TemplateType': ['SpreadsheetDocument', 'BinaryData', 'ActiveDocument', 'HTMLDocument', 'TextDocument', 'GeographicalSchema', 'GraphicalSchema', 'DataCompositionSchema', 'DataCompositionAppearanceTemplate', 'AddIn'],
+    'UseInInterfaceCompatibilityMode': ['Any', 'Taxi', 'Version85'],
+    'TypeReductionMode': ['TransformValues', 'DeleteData', 'Deny'],
+    'TransactionsIsolationLevel': ['Auto', 'ReadUncommitted', 'ReadCommitted', 'RepeatableRead', 'Serializable'],
+    'TableType': ['Table', 'Expression'],
+    'TableDataType': ['NonobjectData', 'ObjectData'],
+    'ChoiceDataGetModeOnInputByString': ['Directly', 'Background'],
+    'HTTPMethod': ['GET', 'HEAD', 'PUT', 'POST', 'DELETE', 'PATCH', 'MERGE', 'OPTIONS', 'TRACE', 'CONNECT', 'PROPFIND', 'PROPPATCH', 'MOVE', 'COPY', 'LOCK', 'UNLOCK', 'MKCOL', 'Any'],
+    'TransferDirection': ['In', 'Out', 'InOut'],
+    'ValueChange': ['Clear', 'DontChange'],
+    # QuickChoice у справочника и других ссылочных — булево; перечислением он бывает здесь:
+    'Constant.QuickChoice': ['Auto', 'Use', 'DontUse'],
+    'CommonAttribute.QuickChoice': ['Auto', 'Use', 'DontUse'],
+    'Attribute.QuickChoice': ['Auto', 'Use', 'DontUse'],
+    # Use: у реквизита и ТЧ — для групп/элементов; у состава общего реквизита — Auto/Use/DontUse;
+    # у регламентного задания — булево, у параметра функциональных опций — список (общего ключа нет).
+    'Attribute.Use': ['ForItem', 'ForFolder', 'ForFolderAndItem'],
+    'TabularSection.Use': ['ForItem', 'ForFolder', 'ForFolderAndItem'],
+    'CommonAttributeContent.Use': ['Auto', 'Use', 'DontUse'],
+    # Свойства объекта, которые модель меняет через modify-property и свойства реквизита — как в meta-compile
+    'Category': ['NavigationPanel', 'ActionsPanel', 'FormCommandBar', 'FormNavigationPanel'],
+    'ChoiceHistoryOnInput': ['Auto', 'DontUse'],
+    'ChoiceMode': ['BothWays', 'QuickChoice', 'FromForm'],
+    'CodeSeries': ['WholeCatalog', 'WithinSubordination', 'WithinOwnerSubordination', 'WholeCharacteristicKind', 'WholeChartOfAccounts'],
+    'CreateOnInput': ['Auto', 'Use', 'DontUse'],
+    'FullTextSearchOnInputByString': ['Use', 'DontUse'],
+    'PredefinedDataUpdate': ['Auto', 'DontAutoUpdate', 'AutoUpdate'],
+    'SearchStringModeOnInputByString': ['Begin', 'AnyPart'],
+    'SubordinationUse': ['ToItems', 'ToFolders', 'ToFoldersAndItems'],
 }
 
 
 def normalize_enum_value(prop_name, value):
-    # 1. Check alias dictionary — silent auto-correct
-    if value in enum_value_aliases:
-        return enum_value_aliases[value]
-    # 2. Case-insensitive match against valid values — silent
-    valid = valid_enum_values.get(prop_name)
+    valid = valid_enum_values.get(f"{obj_type}.{prop_name}") or valid_enum_values.get(prop_name)
+    # 1. Check alias dictionary — silent auto-correct. Словарь общий для всех свойств: у свойства со
+    # списком алиас берётся, только если его результат в списке (иначе «None» дало бы Nonperiodical везде)
+    alias_key = next((k for k in enum_value_aliases if k.lower() == value.lower()), None)
+    if alias_key is not None:
+        aliased = enum_value_aliases[alias_key]
+        if not valid or aliased in valid:
+            return aliased
+    # 2. Case-insensitive match against valid values — silent. Список вида объекта — раньше общего.
     if valid:
         for v in valid:
             if v.lower() == value.lower():
@@ -466,6 +569,44 @@ def normalize_enum_value(prop_name, value):
         sys.exit(1)
     # 4. Unknown property — pass-through (no validation data)
     return value
+
+
+def get_enum_field(obj, field, prop_name):
+    """Значение перечисления из поля объекта DSL (реквизит, таблица внешнего источника…). Не задано —
+    только null или пустая строка: false — значение, его проверит список, а не молча заменит умолчание."""
+    if obj is None:
+        return ''
+    v = obj.get(field)
+    if v is None or str(v) == '':
+        return ''
+    return normalize_enum_value(prop_name, str(v))
+
+
+def quick_choice_from_bool(v):
+    """QuickChoice-перечисление (реквизит, константа, общий реквизит) из булева: true → Use, false → DontUse;
+    строки "true"/"false" — так же (строчная форма). Иначе None — значение идёт обычной нормализацией."""
+    if isinstance(v, bool):
+        return 'Use' if v else 'DontUse'
+    if str(v).lower() == 'true':
+        return 'Use'
+    if str(v).lower() == 'false':
+        return 'DontUse'
+    return None
+
+
+def get_child_prop_value(xml_tag, change_prop, change_value):
+    """Значение свойства реквизита/измерения/ресурса/ТЧ. QuickChoice здесь — перечисление (Auto/Use/
+    DontUse): булево — Use/DontUse, как в meta-compile (литерал true/false платформа не примет). Список —
+    контекстный («Attribute.QuickChoice», «TabularSection.Use»), если он есть, иначе общий по свойству."""
+    if change_prop == 'QuickChoice':
+        qcb = quick_choice_from_bool(change_value)
+        if qcb:
+            return qcb
+    if isinstance(change_value, bool):
+        return "true" if change_value else "false"
+    ctx = 'TabularSection' if xml_tag == 'TabularSection' else 'Attribute'
+    enum_key = f"{ctx}.{change_prop}" if f"{ctx}.{change_prop}" in valid_enum_values else change_prop
+    return normalize_enum_value(enum_key, str(change_value))
 
 
 def new_uuid():
@@ -537,6 +678,49 @@ type_synonyms = {
     "задачассылка": "TaskRef",
     "определяемыйтип": "DefinedType",
     "definedtype": "DefinedType",
+    # Русские имена объектных типов, менеджеров и наборов записей — те самые метки, которые
+    # печатает meta-info. Без них раундтрип «прочитал вывод → подал на вход» рвался:
+    # `ДокументОбъект.Заказ` из источников подписки компилятор отвергал с «Неизвестный тип»,
+    # хотя сам же печатал эту форму через meta-info. Аббревиатуры (ПВХ/ПВР, РС/РН/РБ/РР) приняты
+    # наравне с полными именами: вывод навыка сокращает долгие виды, чтобы в списке на сорок
+    # реквизитов не терялось имя объекта.
+    # Состав держит гард tests/skills/check-typeset-coverage.mjs.
+    "бизнеспроцессменеджер": "BusinessProcessManager",
+    "бизнеспроцессобъект": "BusinessProcessObject",
+    "документменеджер": "DocumentManager",
+    "документобъект": "DocumentObject",
+    "журналдокументовменеджер": "DocumentJournalManager",
+    "задачаменеджер": "TaskManager",
+    "задачаобъект": "TaskObject",
+    "константаменеджерзначения": "ConstantValueManager",
+    "любаяссылка": "AnyRef",
+    "любаяссылкаиб": "AnyIBRef",
+    "наборзаписейперерасчета": "RecalculationRecordSet",
+    "наборзаписейпоследовательности": "SequenceRecordSet",
+    "наборзаписейрб": "AccountingRegisterRecordSet",
+    "наборзаписейрн": "AccumulationRegisterRecordSet",
+    "наборзаписейрр": "CalculationRegisterRecordSet",
+    "наборзаписейрс": "InformationRegisterRecordSet",
+    "обработкаменеджер": "DataProcessorManager",
+    "отчетменеджер": "ReportManager",
+    "пврменеджер": "ChartOfCalculationTypesManager",
+    "пвробъект": "ChartOfCalculationTypesObject",
+    "пврссылка": "ChartOfCalculationTypesRef",
+    "пвхменеджер": "ChartOfCharacteristicTypesManager",
+    "пвхобъект": "ChartOfCharacteristicTypesObject",
+    "пвхссылка": "ChartOfCharacteristicTypesRef",
+    "перечислениеменеджер": "EnumManager",
+    "планобменаменеджер": "ExchangePlanManager",
+    "планобменаобъект": "ExchangePlanObject",
+    "плансчетовменеджер": "ChartOfAccountsManager",
+    "плансчетовобъект": "ChartOfAccountsObject",
+    "регистрбухгалтериименеджер": "AccountingRegisterManager",
+    "регистрнакопленияменеджер": "AccumulationRegisterManager",
+    "регистррасчетаменеджер": "CalculationRegisterManager",
+    "регистрсведенийменеджер": "InformationRegisterManager",
+    "справочникменеджер": "CatalogManager",
+    "справочникобъект": "CatalogObject",
+    "характеристика": "Characteristic",
     "catalogref": "CatalogRef",
     "documentref": "DocumentRef",
     "enumref": "EnumRef",
@@ -544,7 +728,7 @@ type_synonyms = {
     # который является авторитетом. Расхождение держит tests/skills/check-type-synonyms.mjs.
     "время": "Time",
     "time": "Time",
-    "base64binary": "ValueStorage",
+    "base64binary": "BinaryData",
     "binarydata": "BinaryData",
     "двоичныеданные": "BinaryData",
     "хранилищезначений": "ValueStorage",
@@ -602,6 +786,13 @@ def resolve_type_str(type_str):
         type_str = type_str[4:]
     elif '.' in type_str and re.match(r'^d\d+p\d+:', type_str):
         type_str = type_str[type_str.index(':') + 1:]
+    # Хвосты, которые дописывает вывод meta-info к множествам типов: суффикс обобщённого метатипа
+    # и счётчик состава. Копипаста строки оттуда — обычный путь, поэтому хвост снимаем молча.
+    # Срезаем ТОЛЬКО эти известные формы: круглые скобки заняты параметризованными типами
+    # (Число(15,2)), слепой срез скобок сломал бы их.
+    type_str = re.sub(r'\s*\((?:все|all)\)\s*$', '', type_str, flags=re.IGNORECASE).strip()
+    type_str = re.sub(r'\s*[—-]\s*(?:типов|types):\s*\d+\s*$', '', type_str, flags=re.IGNORECASE).strip()
+    type_str = re.sub(r'\s*\((?:типов|types):\s*\d+\)\s*$', '', type_str, flags=re.IGNORECASE).strip()
     # Параметризованные типы: Number(15,2), Строка(100)
     m = re.match(r'^([^(]+)\((.+)\)$', type_str)
     if m:
@@ -625,6 +816,69 @@ def resolve_type_str(type_str):
     if resolved:
         return resolved
     return type_str
+# Разбор примитивного типа DSL: Number / String / Date / DateTime / Time — с синонимами
+# (decimal, numeric, Число, Строка, Дата …), в любом регистре, с пробелами в скобках.
+# Тело общее у всех навыков-компиляторов (семья в check-inline-drift); умолчание для голого типа
+# зависит от места (хранимый реквизит — 10,0 и 10, СКД — без ограничения) и приходит аргументами.
+# Возврат: None — не примитив (ссылки, Boolean, …); {'error'} — база примитива узнана, а
+# параметры нет (вызывающий сообщает ошибку своим способом); иначе описание квалификаторов.
+def parse_primitive_type(type_str, def_digits, def_fraction, def_length):
+    m = re.match(r'^\s*([^\s(]+)\s*(\(.*)?$', type_str or '')
+    if not m:
+        return None
+    rest = m.group(2) or ''
+    kind = {
+        'number': 'Number', 'decimal': 'Number', 'numeric': 'Number', 'число': 'Number',
+        'string': 'String', 'строка': 'String',
+        'date': 'Date', 'дата': 'Date', 'datetime': 'DateTime', 'датавремя': 'DateTime',
+        'time': 'Time', 'время': 'Time',
+    }.get(m.group(1).lower())
+    if not kind:
+        return None
+    bad = {'error': (f"Invalid type '{type_str}'. Expected Number, Number(D), Number(D,F), Number(D,F,nonneg), "
+                     "String, String(N), String(N,fixed), Date, DateTime, Time")}
+    parts = []
+    if rest:
+        m2 = re.match(r'^\((.*)\)\s*$', rest)
+        if not m2:
+            return bad
+        parts = [p.strip().lower() for p in m2.group(1).split(',')]
+    if kind == 'Number':
+        sign = 'Any'
+        if parts and (parts[-1] == 'nonneg' or parts[-1] == 'any'):
+            if parts[-1] == 'nonneg':
+                sign = 'Nonnegative'
+            parts = parts[:-1]
+        if len(parts) > 2:
+            return bad
+        for p in parts:
+            if not re.match(r'^[0-9]{1,9}$', p):
+                return bad
+        d = int(parts[0]) if len(parts) >= 1 else def_digits
+        f = int(parts[1]) if len(parts) >= 2 else (0 if len(parts) == 1 else def_fraction)
+        # Дробная часть у числа без ограничения (0,F) платформа молча обнуляет — это ошибка ввода
+        if d > 38 or f > d:
+            return bad
+        return {'kind': 'Number', 'digits': d, 'fraction': f, 'sign': sign}
+    if kind == 'String':
+        allowed = 'Variable'
+        if len(parts) == 2:
+            if parts[1] == 'fixed' or parts[1] == 'fix':
+                allowed = 'Fixed'
+            elif parts[1] != 'variable':
+                return bad
+        if len(parts) > 2 or (len(parts) >= 1 and not re.match(r'^[0-9]{1,9}$', parts[0])):
+            return bad
+        length = int(parts[0]) if len(parts) >= 1 else def_length
+        # Фиксированную длину у неограниченной строки платформа молча снимает — это ошибка ввода
+        if allowed == 'Fixed' and length == 0:
+            return bad
+        return {'kind': 'String', 'length': length, 'allowed': allowed}
+    if parts:
+        return bad
+    return {'kind': 'Date', 'fractions': kind}
+
+
 def build_type_content_xml(indent, type_str):
     if not type_str:
         return ""
@@ -647,67 +901,36 @@ def build_type_content_xml(indent, type_str):
         lines.append(f"{indent}<v8:Type>xs:boolean</v8:Type>")
         return "\r\n".join(lines)
 
-    # ValueStorage
+    # ValueStorage (ХранилищеЗначения) — v8:ValueStorage. xs:base64Binary платформа читает как ДвоичныеДанные.
     if type_str == "ValueStorage":
-        lines.append(f"{indent}<v8:Type>xs:base64Binary</v8:Type>")
+        lines.append(f"{indent}<v8:Type>v8:ValueStorage</v8:Type>")
         return "\r\n".join(lines)
 
-    # String or String(N)
-    m = re.match(r"^String(\((\d+)\))?$", type_str)
-    if m:
-        length = m.group(2) if m.group(2) else "10"
-        lines.append(f"{indent}<v8:Type>xs:string</v8:Type>")
-        lines.append(f"{indent}<v8:StringQualifiers>")
-        lines.append(f"{indent}\t<v8:Length>{length}</v8:Length>")
-        lines.append(f"{indent}\t<v8:AllowedLength>Variable</v8:AllowedLength>")
-        lines.append(f"{indent}</v8:StringQualifiers>")
-        return "\r\n".join(lines)
-
-    # Number(D,F) or Number(D,F,nonneg)
-    m = re.match(r"^Number\((\d+),(\d+)(,nonneg)?\)$", type_str)
-    if m:
-        digits = m.group(1)
-        fraction = m.group(2)
-        sign = "Nonnegative" if m.group(3) else "Any"
-        lines.append(f"{indent}<v8:Type>xs:decimal</v8:Type>")
-        lines.append(f"{indent}<v8:NumberQualifiers>")
-        lines.append(f"{indent}\t<v8:Digits>{digits}</v8:Digits>")
-        lines.append(f"{indent}\t<v8:FractionDigits>{fraction}</v8:FractionDigits>")
-        lines.append(f"{indent}\t<v8:AllowedSign>{sign}</v8:AllowedSign>")
-        lines.append(f"{indent}</v8:NumberQualifiers>")
-        return "\r\n".join(lines)
-
-    # Number without params -> Number(10,0)
-    if type_str == "Number":
-        lines.append(f"{indent}<v8:Type>xs:decimal</v8:Type>")
-        lines.append(f"{indent}<v8:NumberQualifiers>")
-        lines.append(f"{indent}\t<v8:Digits>10</v8:Digits>")
-        lines.append(f"{indent}\t<v8:FractionDigits>0</v8:FractionDigits>")
-        lines.append(f"{indent}\t<v8:AllowedSign>Any</v8:AllowedSign>")
-        lines.append(f"{indent}</v8:NumberQualifiers>")
-        return "\r\n".join(lines)
-
-    # Date / DateTime
-    if type_str == "Date":
-        lines.append(f"{indent}<v8:Type>xs:dateTime</v8:Type>")
-        lines.append(f"{indent}<v8:DateQualifiers>")
-        lines.append(f"{indent}\t<v8:DateFractions>Date</v8:DateFractions>")
-        lines.append(f"{indent}</v8:DateQualifiers>")
-        return "\r\n".join(lines)
-
-    if type_str == "DateTime":
-        lines.append(f"{indent}<v8:Type>xs:dateTime</v8:Type>")
-        lines.append(f"{indent}<v8:DateQualifiers>")
-        lines.append(f"{indent}\t<v8:DateFractions>DateTime</v8:DateFractions>")
-        lines.append(f"{indent}</v8:DateQualifiers>")
-        return "\r\n".join(lines)
-
-    # Time — третья доля даты, наравне с Date/DateTime.
-    if type_str == "Time":
-        lines.append(f"{indent}<v8:Type>xs:dateTime</v8:Type>")
-        lines.append(f"{indent}<v8:DateQualifiers>")
-        lines.append(f"{indent}\t<v8:DateFractions>Time</v8:DateFractions>")
-        lines.append(f"{indent}</v8:DateQualifiers>")
+    # Примитивы: String / Number / Date / DateTime / Time. Голый тип хранимого реквизита — String(10)
+    # и Number(10,0), как в meta-compile.
+    prim = parse_primitive_type(type_str, 10, 0, 10)
+    if prim:
+        if prim.get('error'):
+            print(prim['error'], file=sys.stderr)
+            sys.exit(1)
+        if prim['kind'] == 'String':
+            lines.append(f"{indent}<v8:Type>xs:string</v8:Type>")
+            lines.append(f"{indent}<v8:StringQualifiers>")
+            lines.append(f"{indent}\t<v8:Length>{prim['length']}</v8:Length>")
+            lines.append(f"{indent}\t<v8:AllowedLength>{prim['allowed']}</v8:AllowedLength>")
+            lines.append(f"{indent}</v8:StringQualifiers>")
+        elif prim['kind'] == 'Number':
+            lines.append(f"{indent}<v8:Type>xs:decimal</v8:Type>")
+            lines.append(f"{indent}<v8:NumberQualifiers>")
+            lines.append(f"{indent}\t<v8:Digits>{prim['digits']}</v8:Digits>")
+            lines.append(f"{indent}\t<v8:FractionDigits>{prim['fraction']}</v8:FractionDigits>")
+            lines.append(f"{indent}\t<v8:AllowedSign>{prim['sign']}</v8:AllowedSign>")
+            lines.append(f"{indent}</v8:NumberQualifiers>")
+        else:
+            lines.append(f"{indent}<v8:Type>xs:dateTime</v8:Type>")
+            lines.append(f"{indent}<v8:DateQualifiers>")
+            lines.append(f"{indent}\t<v8:DateFractions>{prim['fractions']}</v8:DateFractions>")
+            lines.append(f"{indent}</v8:DateQualifiers>")
         return "\r\n".join(lines)
 
     # UUID
@@ -801,16 +1024,24 @@ def build_fill_value_xml(indent, type_str):
 
 
 def build_mltext_xml(indent, tag, text):
-    if not text:
+    # Строка → один язык (ru); словарь { "ru": ..., "en": ... } → по элементу на язык.
+    if isinstance(text, dict):
+        pairs = [(str(k), str(v)) for k, v in text.items()]
+    elif text is not None and str(text):
+        pairs = [("ru", str(text))]
+    else:
+        pairs = []
+    if not pairs:
         return f"{indent}<{tag}/>"
-    lines = [
-        f"{indent}<{tag}>",
-        f"{indent}\t<v8:item>",
-        f"{indent}\t\t<v8:lang>ru</v8:lang>",
-        f"{indent}\t\t<v8:content>{esc_xml_text(text)}</v8:content>",
-        f"{indent}\t</v8:item>",
-        f"{indent}</{tag}>",
-    ]
+    lines = [f"{indent}<{tag}>"]
+    for lang, content in pairs:
+        lines += [
+            f"{indent}\t<v8:item>",
+            f"{indent}\t\t<v8:lang>{lang}</v8:lang>",
+            f"{indent}\t\t<v8:content>{esc_xml_text(content)}</v8:content>",
+            f"{indent}\t</v8:item>",
+        ]
+    lines.append(f"{indent}</{tag}>")
     return "\r\n".join(lines)
 
 
@@ -933,21 +1164,6 @@ def find_element_by_name(container, elem_local_name, name_value):
     return None
 
 
-def find_last_element_of_type(container, local_name):
-    last = None
-    for child in container:
-        if localname(child) == local_name:
-            last = child
-    return last
-
-
-def find_first_element_of_type(container, local_name):
-    for child in container:
-        if localname(child) == local_name:
-            return child
-    return None
-
-
 def ensure_child_objects_open():
     """Ensure ChildObjects element exists and is open (not self-closing empty)."""
     global child_objects_el
@@ -1015,6 +1231,16 @@ def collapse_child_objects_if_empty():
 # ============================================================
 
 
+# Флаг nonneg — то же, что хвост ,nonneg у числового типа; к нечисловому типу не применяется.
+def add_nonneg_flag(type_str, flags):
+    if not type_str or 'nonneg' not in [str(f).lower() for f in (flags or [])]:
+        return type_str
+    prim = parse_primitive_type(resolve_type_str(type_str), 10, 0, 10)
+    if prim and prim.get('kind') == 'Number':
+        return f"Number({prim['digits']},{prim['fraction']},nonneg)"
+    return type_str
+
+
 def parse_attribute_shorthand(val):
     """Parse attribute definition from string shorthand or dict object."""
     if isinstance(val, str):
@@ -1047,6 +1273,7 @@ def parse_attribute_shorthand(val):
         parsed["name"] = colon_parts[0].strip()
         if len(colon_parts) > 1:
             parsed["type"] = colon_parts[1].strip()
+        parsed["type"] = add_nonneg_flag(parsed["type"], parsed["flags"])
 
         parsed["synonym"] = split_camel_case(parsed["name"])
         return parsed
@@ -1065,10 +1292,11 @@ def parse_attribute_shorthand(val):
         "before": str(val.get("before", "")),
         # Поле таблицы внешнего источника (контекст eds-field).
         "nameInDataSource": str(val.get("nameInDataSource", "")),
-        "readOnly": val.get("readOnly") is True,
-        "allowNull": val.get("allowNull") is True,
+        "readOnly": get_dsl_bool(val, ['readOnly'], False),
+        "allowNull": get_dsl_bool(val, ['allowNull'], False),
     }
     # Map flags to properties
+    result["type"] = add_nonneg_flag(result["type"], result["flags"])
     if "req" in result["flags"] and not result["fillChecking"]:
         result["fillChecking"] = "ShowError"
     if "index" in result["flags"] and not result["indexing"]:
@@ -1134,6 +1362,33 @@ RESERVED_ATTR_NAMES_RU = {
     'Счет', 'ТипЗначения', 'ПериодДействияБазовый',
 }
 
+
+def reserved_command_names():
+    """Имена стандартных команд вида — англ. и рус., в нижнем регистре: команда объекта с таким именем
+    не загрузится («Имя команды не может совпадать с именем стандартной команды»; регистр не важен, от
+    UseStandardCommands не зависит — замер 8.3.24/8.3.27). Вида нет в карте — ограничения нет
+    (перечисление, план обмена; критерий отбора и таблица внешнего источника не замерены)."""
+    open_list = {"openlist", "открытьсписок"}
+    create = {"create", "создать"}
+    folder = {"createfolder", "создатьгруппу"}
+    by_value = {"openbyvalue", "открытьпозначению"}
+    based_on = {"createbasedon", "создатьнаосновании"}
+    return {
+        "Catalog":                    open_list | create | folder | by_value | based_on,
+        "ChartOfCharacteristicTypes": open_list | create | folder | based_on,
+        "Task":                       open_list | create | by_value | based_on,
+        "Document":                   open_list | create | based_on,
+        "BusinessProcess":            open_list | create | based_on,
+        "ChartOfAccounts":            open_list | create | based_on,
+        "ChartOfCalculationTypes":    open_list | create | based_on,
+        "InformationRegister":        open_list | create | by_value,
+        "AccumulationRegister":       open_list,
+        "AccountingRegister":         open_list,
+        "CalculationRegister":        open_list,
+        "DocumentJournal":            open_list,
+        "DataProcessor":              {"open", "открыть"},
+        "Report":                     {"open", "открыть"},
+    }
 
 # Стандартные реквизиты по типу объекта (EN + RU). Совпадение имени реквизита с ними платформа
 # не позволит — жёсткий отказ. Контексты вне карты → предупреждение по плоскому списку.
@@ -1233,9 +1488,9 @@ def build_attribute_fragment(parsed, context, indent, elem_tag="Attribute"):
         lines.append(f"{indent}\t\t<ChoiceForm/>")
         nids = parsed.get("nameInDataSource") or parsed["name"]
         lines.append(f"{indent}\t\t<NameInDataSource>{esc_xml_text(str(nids))}</NameInDataSource>")
-        ro = "true" if (parsed.get("readOnly") is True or "readonly" in parsed["flags"]) else "false"
+        ro = "true" if (get_dsl_bool(parsed, ['readOnly'], False) or "readonly" in parsed["flags"]) else "false"
         lines.append(f"{indent}\t\t<ReadOnly>{ro}</ReadOnly>")
-        an = "true" if (parsed.get("allowNull") is True or "nullable" in parsed["flags"]) else "false"
+        an = "true" if (get_dsl_bool(parsed, ['allowNull'], False) or "nullable" in parsed["flags"]) else "false"
         lines.append(f"{indent}\t\t<AllowNull>{an}</AllowNull>")
 
     # Use -- catalog only
@@ -1643,6 +1898,9 @@ valid_child_types = {
     "Task": ["attributes", "tabularSections", "forms", "templates", "commands"],
     "Report": ["attributes", "tabularSections", "forms", "templates", "commands"],
     "DataProcessor": ["attributes", "tabularSections", "forms", "templates", "commands"],
+    # Внешняя обработка/отчёт: команд объекта нет — платформа выбрасывает их при сборке.
+    "ExternalDataProcessor": ["attributes", "tabularSections", "forms", "templates"],
+    "ExternalReport": ["attributes", "tabularSections", "forms", "templates"],
     "Enum": ["enumValues", "forms", "templates", "commands"],
     "InformationRegister": ["dimensions", "resources", "attributes", "forms", "templates", "commands"],
     "AccumulationRegister": ["dimensions", "resources", "attributes", "forms", "templates", "commands"],
@@ -1654,13 +1912,58 @@ valid_child_types = {
     "Table": ["fields", "forms", "templates", "commands"],
 }
 
-# Canonical child order in ChildObjects
-child_order = [
-    "Resource", "Dimension", "Attribute", "TabularSection", "Field", "Table", "Function",
-    "AccountingFlag", "ExtDimensionAccountingFlag",
-    "EnumValue", "Column", "AddressingAttribute", "Recalculation",
-    "Form", "Template", "Command",
-]
+def object_child_order():
+    """Порядок групп в <ChildObjects> объекта по виду. Это xs:sequence <Вид>ChildObjects из MDClasses XSD,
+    сверенный выгрузкой платформы: выгрузка сама ставит группы в этот порядок, так что вставка не на место
+    даёт дифф при следующей выгрузке. Единого порядка нет — у документа Form стоит до TabularSection."""
+    return {
+        "Catalog":                    ["Attribute", "TabularSection", "Form", "Template", "Command"],
+        "Document":                   ["Attribute", "Form", "TabularSection", "Template", "Command"],
+        "ExchangePlan":               ["Attribute", "TabularSection", "Form", "Template", "Command"],
+        "ChartOfCharacteristicTypes": ["Attribute", "TabularSection", "Form", "Template", "Command"],
+        "ChartOfAccounts":            ["Attribute", "TabularSection", "AccountingFlag", "ExtDimensionAccountingFlag", "Form", "Template", "Command"],
+        "ChartOfCalculationTypes":    ["Attribute", "TabularSection", "Form", "Template", "Command"],
+        "BusinessProcess":            ["Attribute", "TabularSection", "Form", "Template", "Command"],
+        "Task":                       ["Attribute", "TabularSection", "Form", "Template", "AddressingAttribute", "Command"],
+        "DataProcessor":              ["Attribute", "TabularSection", "Form", "Template", "Command"],
+        "Report":                     ["Attribute", "TabularSection", "Form", "Template", "Command"],
+        "ExternalDataProcessor":      ["Attribute", "TabularSection", "Form", "Template"],
+        "ExternalReport":             ["Attribute", "TabularSection", "Form", "Template"],
+        "Enum":                       ["EnumValue", "Form", "Template", "Command"],
+        "InformationRegister":        ["Resource", "Attribute", "Dimension", "Form", "Template", "Command"],
+        "AccumulationRegister":       ["Resource", "Attribute", "Dimension", "Form", "Template", "Command"],
+        "AccountingRegister":         ["Dimension", "Resource", "Attribute", "Form", "Template", "Command"],
+        "CalculationRegister":        ["Resource", "Attribute", "Dimension", "Recalculation", "Form", "Template", "Command"],
+        "DocumentJournal":            ["Column", "Form", "Template", "Command"],
+        "Table":                      ["Field", "Form", "Command", "Template"],
+        "ExternalDataSource":         ["Table", "Cube", "Function"],
+        "Cube":                       ["DimensionTable", "Dimension", "Resource", "Form", "Command", "Template"],
+        "DimensionTable":             ["Field", "Form", "Command", "Template"],
+        "FilterCriterion":            ["Form", "Command"],
+        "SettingsStorage":            ["Form", "Template"],
+        "TabularSection":             ["Attribute"],
+    }
+
+
+def find_child_anchor(container, tag, obj_type):
+    """Элемент <ChildObjects>, ПЕРЕД которым встаёт новый <tag>; None — дописать в конец.
+    Сразу за последним элементом своего тега, иначе перед первым элементом группы, идущей
+    по канону вида позже. Вид или тег вне канона — None, как раньше."""
+    children = [c for c in container if isinstance(c.tag, str)]
+    last_idx = -1
+    for i, c in enumerate(children):
+        if c.tag.rsplit('}', 1)[-1] == tag:
+            last_idx = i
+    if last_idx >= 0:
+        return children[last_idx + 1] if last_idx + 1 < len(children) else None
+    order = object_child_order().get(obj_type)
+    if not order or tag not in order:
+        return None
+    later = order[order.index(tag) + 1:]
+    for c in children:
+        if c.tag.rsplit('}', 1)[-1] in later:
+            return c
+    return None
 
 # Map from DSL child type to XML element name
 child_type_to_xml_tag = {
@@ -1788,7 +2091,7 @@ def emit_eds_function(indent, fn_name, val, type_xml):
         expr = str(val.get('expression') or val.get('expressionInDataSource') or '')
         returns = str(val.get('returns') or val.get('returnType') or '')
         if val.get('returnValue') is not None:
-            return_value = val.get('returnValue') is True
+            return_value = get_dsl_bool(val, ['returnValue'], False)
         fn_synonym = val.get('synonym')
         fn_comment = str(val['comment']) if val.get('comment') else ''
     if not expr:
@@ -1812,6 +2115,7 @@ def emit_eds_function(indent, fn_name, val, type_xml):
     X(f'{indent}\t</Properties>')
     X(f'{indent}</Function>')
 
+
 def emit_eds_table_properties(indent, src_name, table_name, t, char_xml, default_forms_xml):
     """Свойства таблицы: 38 узлов в порядке выгрузки платформы.
 
@@ -1828,7 +2132,7 @@ def emit_eds_table_properties(indent, src_name, table_name, t, char_xml, default
     else:
         X(f'{i}<Comment/>')
 
-    table_type = str(t.get('tableType') or 'Table')
+    table_type = normalize_enum_value('TableType', str(t['tableType'])) if t.get('tableType') else 'Table'
     X(f'{i}<TableType>{table_type}</TableType>')
     # Имя в источнике по умолчанию равно имени объекта — так поступает и платформа.
     if t.get('nameInDataSource'):
@@ -1840,7 +2144,7 @@ def emit_eds_table_properties(indent, src_name, table_name, t, char_xml, default
     X(f'{i}<NameInDataSource>{esc_xml_text(nids)}</NameInDataSource>' if nids else f'{i}<NameInDataSource/>')
     expr = str(t.get('expressionInDataSource') or t.get('expression') or '')
     X(f'{i}<ExpressionInDataSource>{esc_xml_text(expr)}</ExpressionInDataSource>' if expr else f'{i}<ExpressionInDataSource/>')
-    X(f'{i}<TableDataType>{t.get("tableDataType") or "NonobjectData"}</TableDataType>')
+    X(f'{i}<TableDataType>{normalize_enum_value("TableDataType", str(t["tableDataType"])) if t.get("tableDataType") else "NonobjectData"}</TableDataType>')
 
     emit_eds_field_ref_list(i, 'KeyFields', t.get('keyFields'), src_name, table_name)
     emit_eds_field_ref_scalar(i, 'PresentationField', t.get('presentationField'), src_name, table_name)
@@ -1859,8 +2163,8 @@ def emit_eds_table_properties(indent, src_name, table_name, t, char_xml, default
     else:
         X(f'{i}<Characteristics/>')
 
-    X(f'{i}<UseStandardCommands>{"false" if t.get("useStandardCommands") is False else "true"}</UseStandardCommands>')
-    X(f'{i}<QuickChoice>{"true" if t.get("quickChoice") is True else "false"}</QuickChoice>')
+    X(f'{i}<UseStandardCommands>{"false" if (not get_dsl_bool(t, ["useStandardCommands"], True)) else "true"}</UseStandardCommands>')
+    X(f'{i}<QuickChoice>{"true" if get_dsl_bool(t, ["quickChoice"], False) else "false"}</QuickChoice>')
     # Ввод по строке: ключа нет → выводим из поля представления (так делает платформа при загрузке).
     # Явный список, в том числе пустой, уважаем как есть — отсюда presence-aware проверка.
     if 'inputByString' in t:
@@ -1870,10 +2174,10 @@ def emit_eds_table_properties(indent, src_name, table_name, t, char_xml, default
     else:
         ibs = None
     emit_eds_field_ref_list(i, 'InputByString', ibs, src_name, table_name)
-    X(f'{i}<CreateOnInput>{t.get("createOnInput") or "Auto"}</CreateOnInput>')
-    X(f'{i}<SearchStringModeOnInputByString>{t.get("searchStringModeOnInputByString") or "Begin"}</SearchStringModeOnInputByString>')
-    X(f'{i}<ChoiceDataGetModeOnInputByString>{t.get("choiceDataGetModeOnInputByString") or "Directly"}</ChoiceDataGetModeOnInputByString>')
-    X(f'{i}<ChoiceHistoryOnInput>{t.get("choiceHistoryOnInput") or "Auto"}</ChoiceHistoryOnInput>')
+    X(f'{i}<CreateOnInput>{get_enum_field(t, "createOnInput", "CreateOnInput") or "Auto"}</CreateOnInput>')
+    X(f'{i}<SearchStringModeOnInputByString>{get_enum_field(t, "searchStringModeOnInputByString", "SearchStringModeOnInputByString") or "Begin"}</SearchStringModeOnInputByString>')
+    X(f'{i}<ChoiceDataGetModeOnInputByString>{normalize_enum_value("ChoiceDataGetModeOnInputByString", str(t["choiceDataGetModeOnInputByString"])) if t.get("choiceDataGetModeOnInputByString") else "Directly"}</ChoiceDataGetModeOnInputByString>')
+    X(f'{i}<ChoiceHistoryOnInput>{get_enum_field(t, "choiceHistoryOnInput", "ChoiceHistoryOnInput") or "Auto"}</ChoiceHistoryOnInput>')
 
     # Пустая строка — четыре слота всё равно обязаны быть: в свойствах таблицы их ровно 38.
     if default_forms_xml:
@@ -1885,14 +2189,15 @@ def emit_eds_table_properties(indent, src_name, table_name, t, char_xml, default
                      'ExtendedRecordPresentation', 'ListPresentation', 'ExtendedListPresentation', 'Explanation'):
         key = pres_tag[0].lower() + pres_tag[1:]
         emit_mltext(i, pres_tag, t.get(key))
-    X(f'{i}<IncludeHelpInContents>{"true" if t.get("includeHelpInContents") is True else "false"}</IncludeHelpInContents>')
-    X(f'{i}<ReadOnly>{"true" if t.get("readOnly") is True else "false"}</ReadOnly>')
-    X(f'{i}<TransactionsIsolationLevel>{t.get("transactionsIsolationLevel") or "Auto"}</TransactionsIsolationLevel>')
+    X(f'{i}<IncludeHelpInContents>{"true" if get_dsl_bool(t, ["includeHelpInContents"], False) else "false"}</IncludeHelpInContents>')
+    X(f'{i}<ReadOnly>{"true" if get_dsl_bool(t, ["readOnly"], False) else "false"}</ReadOnly>')
+    X(f'{i}<TransactionsIsolationLevel>{normalize_enum_value("TransactionsIsolationLevel", str(t["transactionsIsolationLevel"])) if t.get("transactionsIsolationLevel") else "Auto"}</TransactionsIsolationLevel>')
     emit_eds_field_ref_scalar(i, 'DataVersionField', t.get('dataVersionField'), src_name, table_name)
-    X(f'{i}<EditType>{t.get("editType") or "InDialog"}</EditType>')
+    X(f'{i}<EditType>{get_enum_field(t, "editType", "EditType") or "InDialog"}</EditType>')
     emit_md_ref_list(i, 'BasedOn', t.get('basedOn'))
     emit_eds_field_ref_list(i, 'DataLockFields', t.get('dataLockFields'), src_name, table_name)
     X(f'{i}<DataLockControlMode>{t.get("dataLockControlMode") or "Automatic"}</DataLockControlMode>')
+
 
 EDS_TABLE_GENERATED_TYPES = (
     ('ExternalDataSourceTableManager', 'Manager'),
@@ -2034,8 +2339,7 @@ def convert_inline_to_definition(operation, value):
         for item in items:
             dot_idx = item.find(".")
             if dot_idx <= 0:
-                warn(f"Invalid ts-attribute format (expected TSName.AttrDef): {item}")
-                continue
+                die(f"Invalid ts-attribute format (expected TSName.AttrDef): {item}")
             ts_name = item[:dot_idx].strip()
             rest = item[dot_idx + 1:].strip()
             if ts_name not in ts_groups:
@@ -2056,8 +2360,7 @@ def convert_inline_to_definition(operation, value):
                 for elem_def in ts_groups[ts_name]:
                     colon_idx = elem_def.find(":")
                     if colon_idx <= 0:
-                        warn(f"Invalid modify format (expected Name: key=val): {elem_def}")
-                        continue
+                        die(f"Invalid modify format (expected Name: key=val): {elem_def}")
                     elem_name = elem_def[:colon_idx].strip()
                     changes_part = elem_def[colon_idx + 1:].strip()
                     changes_obj = {}
@@ -2145,7 +2448,7 @@ def convert_inline_to_definition(operation, value):
                     v = kv[eq_idx + 1:].strip()
                     props_obj[k] = v
                 else:
-                    warn(f"Invalid property format (expected Key=Value): {kv}")
+                    die(f"Invalid property format (expected Key=Value): {kv}")
             definition["modify"] = {"properties": props_obj}
         else:
             # "ElementName: key=val, key=val ;; Element2: key=val"
@@ -2154,8 +2457,7 @@ def convert_inline_to_definition(operation, value):
             for elem_def in elem_defs:
                 colon_idx = elem_def.find(":")
                 if colon_idx <= 0:
-                    warn(f"Invalid modify format (expected Name: key=val): {elem_def}")
-                    continue
+                    die(f"Invalid modify format (expected Name: key=val): {elem_def}")
                 elem_name = elem_def[:colon_idx].strip()
                 changes_part = elem_def[colon_idx + 1:].strip()
                 changes_obj = {}
@@ -2178,8 +2480,9 @@ def convert_inline_to_definition(operation, value):
 # ============================================================
 
 
-def find_insertion_point(xml_tag, parsed):
-    """Find reference node for insertion. Returns element or None (meaning append)."""
+def find_insertion_point(xml_tag, parsed, kind=None):
+    """Find reference node for insertion. Returns element or None (meaning append).
+    kind — вид владельца контейнера для канона (по умолчанию вид объекта; для ТЧ — TabularSection)."""
     if child_objects_el is None:
         return None
 
@@ -2190,44 +2493,23 @@ def find_insertion_point(xml_tag, parsed):
     if after_name:
         after_el = find_element_by_name(child_objects_el, xml_tag, after_name)
         if after_el is not None:
-            # Insert after = insert before the next element sibling
+            # Insert after = insert before the next element sibling, какого бы вида он ни был:
+            # за последним элементом группы идёт уже следующая группа, а не конец ChildObjects
             nxt = after_el.getnext()
             while nxt is not None and not isinstance(nxt.tag, str):
                 nxt = nxt.getnext()
-            if nxt is not None and localname(nxt) == xml_tag:
-                return nxt
-            return None  # append
+            return nxt
         else:
-            warn(f"after='{after_name}': element '{after_name}' not found in {xml_tag}, appending")
+            warn(f"after='{after_name}': element '{after_name}' not found in {xml_tag}, using default position")
 
     if before_name:
         before_el = find_element_by_name(child_objects_el, xml_tag, before_name)
         if before_el is not None:
             return before_el
-        warn(f"before='{before_name}': element '{before_name}' not found in {xml_tag}, appending")
+        warn(f"before='{before_name}': element '{before_name}' not found in {xml_tag}, using default position")
 
-    # Default: after last element of this type, or in canonical position
-    last_of_type = find_last_element_of_type(child_objects_el, xml_tag)
-    if last_of_type is not None:
-        nxt = last_of_type.getnext()
-        while nxt is not None and not isinstance(nxt.tag, str):
-            nxt = nxt.getnext()
-        return nxt  # None means append (correct: after last of type)
-
-    # No elements of this type yet -- find canonical position
-    if xml_tag in child_order:
-        tag_idx = child_order.index(xml_tag)
-    else:
-        return None
-
-    # Find first element of any type that comes AFTER in the canonical order
-    for i in range(tag_idx + 1, len(child_order)):
-        next_tag = child_order[i]
-        first_of_next = find_first_element_of_type(child_objects_el, next_tag)
-        if first_of_next is not None:
-            return first_of_next
-
-    return None  # append at end
+    # Default: after last element of this type, or in canonical position of the owner kind
+    return find_child_anchor(child_objects_el, xml_tag, kind or obj_type)
 
 
 def process_add(add_def):
@@ -2240,21 +2522,18 @@ def process_add(add_def):
         child_type = resolve_child_type_key(raw_key)
 
         if not child_type:
-            warn(f"Unknown add child type: {raw_key}")
-            continue
+            die(f"Unknown add child type: {raw_key}")
 
         # Validate allowed. Проверяем НАЛИЧИЕ ключа, а не истинность списка: пустой список
         # (объект без допустимых детей) трактовался как «ограничений нет», и чужой ребёнок
         # молча записывался в объект.
         if obj_type in valid_child_types:
             if child_type not in valid_child_types[obj_type]:
-                warn(f"{child_type} not allowed for {obj_type}, skipping")
-                continue
+                die(f"{child_type} not allowed for {obj_type}")
 
         xml_tag = child_type_to_xml_tag.get(child_type)
         if not xml_tag:
-            warn(f"No XML tag mapping for {child_type}")
-            continue
+            die(f"No XML tag mapping for {child_type}")
 
         ensure_child_objects_open()
         indent = get_child_indent(child_objects_el)
@@ -2291,13 +2570,12 @@ def process_add(add_def):
                 bad_key = next((k for k in ('characteristics', 'defaultObjectForm', 'defaultRecordForm',
                                             'defaultListForm', 'defaultChoiceForm') if tv.get(k)), None)
                 if bad_key:
-                    warn(f"Ключ '{bad_key}' не поддержан при добавлении таблицы: форму назначает навык form-add, характеристики — навык meta-compile. Таблица '{tbl_name}' пропущена.")
-                    continue
+                    die(f"Ключ '{bad_key}' не поддержан при добавлении таблицы: форму назначает навык form-add, характеристики — навык meta-compile.")
                 if tbl_name in existing_names:
                     warn(f"Table '{tbl_name}' already exists, skipping")
                     continue
                 table_path = os.path.join(tables_dir, f"{tbl_name}.xml")
-                if os.path.exists(table_path):
+                if exists_pending_or_file(table_path):
                     warn(f"\u0424\u0430\u0439\u043b \u0442\u0430\u0431\u043b\u0438\u0446\u044b \u0443\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u0435\u0442: {table_path} \u2014 \u043f\u0440\u043e\u043f\u0443\u0441\u043a\u0430\u044e")
                     continue
                 field_parts = []
@@ -2305,9 +2583,7 @@ def process_add(add_def):
                     field_parts.append(build_attribute_fragment(parse_attribute_shorthand(f), "eds-field", "\t\t\t", "Field"))
                 fields_xml = "\r\n".join(field_parts)
                 table_xml = build_eds_table_xml(obj_name, tbl_name, entry, fields_xml, '', '')
-                os.makedirs(tables_dir, exist_ok=True)
-                with open(table_path, "w", encoding="utf-8-sig", newline="") as fh:
-                    fh.write(table_xml.rstrip("\r\n"))
+                pending_writes[table_path] = table_xml.rstrip("\r\n")
                 nodes = import_fragment(f"{indent}<Table>{esc_xml_text(tbl_name)}</Table>")
                 ref_node = find_insertion_point("Table", {"name": tbl_name})
                 for node in nodes:
@@ -2445,10 +2721,10 @@ def process_add(add_def):
             # эту ответственность здесь нельзя: получится висячая регистрация без файла.
             skill_name = "form-add" if child_type == "forms" else "template-add"
             what_name = "Форму" if child_type == "forms" else "Макет"
-            warn(
+            die(
                 f"{what_name} добавляет навык {skill_name} "
                 "(он создаёт и файл, и запись в ChildObjects). "
-                "meta-edit этого не делает — операция пропущена."
+                "meta-edit этого не делает."
             )
 
         elif child_type == "commands":
@@ -2460,13 +2736,13 @@ def process_add(add_def):
                 if item_name in existing_names:
                     warn(f"Command '{item_name}' already exists, skipping")
                     continue
+                if item_name.lower() in reserved_command_names().get(obj_type, set()):
+                    die(f"meta-edit: имя команды '{item_name}' совпадает со стандартной командой объекта '{obj_type}'. Выберите другое имя.")
                 # У команды есть модуль обработчика (Commands/<Имя>/Ext/CommandModule.bsl) — в корпусе
                 # он есть у всех команд без исключения. Пишем ту же заготовку, что и meta-compile.
                 cmd_ext_dir = os.path.join(os.path.dirname(resolved_path), obj_name, "Commands", item_name, "Ext")
                 cmd_mod_path = os.path.join(cmd_ext_dir, "CommandModule.bsl")
-                os.makedirs(cmd_ext_dir, exist_ok=True)
-                with open(cmd_mod_path, "w", encoding="utf-8-sig", newline="") as fh:
-                    fh.write("&НаКлиенте\r\nПроцедура ОбработкаКоманды(ПараметрКоманды, ПараметрыВыполненияКоманды)\r\n\r\n\t// Вставьте обработчик команды.\r\n\r\nКонецПроцедуры\r\n")
+                pending_writes[cmd_mod_path] = ("&НаКлиенте\r\nПроцедура ОбработкаКоманды(ПараметрКоманды, ПараметрыВыполненияКоманды)\r\n\r\n\t// Вставьте обработчик команды.\r\n\r\nКонецПроцедуры\r\n")
                 fragment_xml = build_command_fragment(item_name, indent)
                 nodes = import_fragment(fragment_xml)
                 ref_node = find_insertion_point("Command", {"after": "", "before": ""})
@@ -2488,21 +2764,18 @@ def process_remove(remove_def):
         child_type = resolve_child_type_key(raw_key)
 
         if not child_type:
-            warn(f"Unknown remove child type: {raw_key}")
-            continue
+            die(f"Unknown remove child type: {raw_key}")
         if child_type == "properties":
-            warn("Cannot remove properties -- use modify instead")
-            continue
+            die("Cannot remove properties -- use modify instead")
         if child_type in ("forms", "templates"):
             # Снять регистрацию мало — надо удалить и файлы; это делают form-remove / template-remove.
             skill_name = "form-remove" if child_type == "forms" else "template-remove"
             what_name = "Форму" if child_type == "forms" else "Макет"
-            warn(
+            die(
                 f"{what_name} удаляет навык {skill_name} "
                 "(он убирает и файлы, и запись в ChildObjects). "
-                "meta-edit этого не делает — операция пропущена."
+                "meta-edit этого не делает."
             )
-            continue
 
         xml_tag = child_type_to_xml_tag.get(child_type)
         if not xml_tag or child_objects_el is None:
@@ -2532,6 +2805,17 @@ def modify_properties(props_def):
     global modify_count
 
     for prop_name, prop_value in props_def.items():
+        prop_name = canonical_name(prop_name, list(known_object_props) + list(complex_property_map))
+        # Свойство-список: наличие элемента решает get_list_property_element (тип объекта, заимствование)
+        if prop_name in complex_property_map:
+            values_list = []
+            if isinstance(prop_value, list):
+                values_list = [str(v) for v in prop_value]
+            else:
+                values_list = [v.strip() for v in str(prop_value).split(";;") if v.strip()]
+            set_complex_property(prop_name, values_list)
+            continue
+
         # Find the property element in Properties
         prop_el = None
         for child in properties_el:
@@ -2549,17 +2833,20 @@ def modify_properties(props_def):
                 insert_property_in_order(properties_el, new_nodes[0], None, prop_name)
                 prop_el = new_nodes[0]
             else:
-                warn(f"Property '{prop_name}': could not create element")
-                continue
+                die(f"Property '{prop_name}': could not create element")
 
-        # Complex property: Owners, RegisterRecords, BasedOn, InputByString
-        if prop_name in complex_property_map:
-            values_list = []
-            if isinstance(prop_value, list):
-                values_list = [str(v) for v in prop_value]
-            else:
-                values_list = [v.strip() for v in str(prop_value).split(";;") if v.strip()]
-            set_complex_property(prop_name, values_list)
+        # Многоязычная строка (синоним, представления, пояснение…): простой текст в таком теге платформа
+        # не загружает. Узел заменяется целиком — и пустой, и уже заполненный.
+        if prop_name in local_string_object_props:
+            ml_nodes = import_fragment(build_mltext_xml(get_child_indent(properties_el), prop_name, prop_value))
+            if ml_nodes:
+                idx = list(properties_el).index(prop_el)
+                ml_nodes[0].tail = prop_el.tail
+                properties_el.insert(idx + 1, ml_nodes[0])
+                remove_node_with_whitespace(prop_el)
+                shown = '; '.join(f"{k}: {v}" for k, v in prop_value.items()) if isinstance(prop_value, dict) else str(prop_value)
+                info(f"Modified property: {prop_name} = {shown}")
+                modify_count += 1
             continue
 
         # Handle boolean values
@@ -2591,7 +2878,9 @@ def modify_properties(props_def):
         # Значение свойства-перечисления приводим к канону (как это делает meta-compile): иначе
         # в XML уезжает то, что дала модель, и платформа отвергает выгрузку уже при загрузке.
         # Неизвестное свойство функция пропускает как есть, неизвестное значение — отвергает.
-        value_str = normalize_enum_value(prop_name, value_str)
+        # QuickChoice константы и общего реквизита — перечисление: булево → Use/DontUse, как в meta-compile.
+        qcb = quick_choice_from_bool(prop_value) if prop_name == 'QuickChoice' and f"{obj_type}.QuickChoice" in valid_enum_values else None
+        value_str = qcb or normalize_enum_value(prop_name, value_str)
 
         # Set inner text — clear children first, set text
         for ch in list(prop_el):
@@ -2600,20 +2889,36 @@ def modify_properties(props_def):
         info(f"Modified property: {prop_name} = {value_str}")
         modify_count += 1
 
+        # Код/номер нулевой длины не может стоять во вводе по строке: платформа отвергает загрузку —
+        # «Указано неверное поле для ввода по строке: Код/Номер». Убираем поле вслед за длиной.
+        if prop_name in ('CodeLength', 'NumberLength') and value_str.strip() == '0':
+            std_attr = 'Code' if prop_name == 'CodeLength' else 'Number'
+            ib_el = next((c for c in properties_el if isinstance(c.tag, str) and localname(c) == 'InputByString'), None)
+            if ib_el is not None:
+                cur = [(c.text or '').strip() for c in ib_el if isinstance(c.tag, str)]
+                keep = [v for v in cur if not v.endswith(f'.StandardAttribute.{std_attr}')]
+                if len(keep) < len(cur):
+                    set_complex_property('InputByString', keep)
+                    info(f"InputByString: removed StandardAttribute.{std_attr} ({prop_name}=0 — a zero-length field cannot be an input-by-string field)")
+
 
 def modify_child_elements(modify_def, child_type):
     global add_count, remove_count, modify_count, child_objects_el
 
     xml_tag = child_type_to_xml_tag.get(child_type)
     if not xml_tag or child_objects_el is None:
-        warn(f"No ChildObjects or unknown tag for {child_type}")
-        return
+        die(f"No ChildObjects or unknown tag for {child_type}")
 
     for elem_name, changes in modify_def.items():
         el = find_element_by_name(child_objects_el, xml_tag, elem_name)
         if el is None:
-            warn(f"{xml_tag} '{elem_name}' not found for modify")
-            continue
+            # ТЧ заимствованного объекта появляется в расширении только заимствованием — подсказать как
+            hint = ""
+            belonging = find_property_element("ObjectBelonging")
+            if xml_tag == "TabularSection" and belonging is not None and (belonging.text or "") == "Adopted":
+                hint = (f" — in an extension, borrow it first: cfe-borrow -Object "
+                        f"{obj_type}.{obj_name}.TabularSection.{elem_name}")
+            die(f"{xml_tag} '{elem_name}' not found for modify{hint}")
 
         # Find Properties inside the element
         props_el = None
@@ -2622,10 +2927,10 @@ def modify_child_elements(modify_def, child_type):
                 props_el = gc
                 break
         if props_el is None:
-            warn(f"{xml_tag} '{elem_name}': no Properties element found")
-            continue
+            die(f"{xml_tag} '{elem_name}': no Properties element found")
 
         for change_prop, change_value in changes.items():
+            change_prop = canonical_name(change_prop, child_modify_keys + list(known_child_props))
             # TS child attribute operations (add/remove/modify attrs inside a TabularSection)
             if xml_tag == "TabularSection" and change_prop in ("add", "remove", "modify"):
                 # Find ChildObjects inside this TS element
@@ -2637,8 +2942,7 @@ def modify_child_elements(modify_def, child_type):
 
                 if change_prop == "add":
                     if ts_child_obj_el is None:
-                        warn(f"TS '{elem_name}' has no ChildObjects element, cannot add attributes")
-                        continue
+                        die(f"TS '{elem_name}' has no ChildObjects element, cannot add attributes")
                     # Ensure ChildObjects is open (not self-closing empty)
                     has_ts_child_elements = any(True for _ in ts_child_obj_el)
                     if not has_ts_child_elements:
@@ -2657,7 +2961,7 @@ def modify_child_elements(modify_def, child_type):
                         nodes = import_fragment(fragment_xml)
                         saved_co = child_objects_el
                         child_objects_el = ts_child_obj_el
-                        ref_node = find_insertion_point("Attribute", parsed)
+                        ref_node = find_insertion_point("Attribute", parsed, "TabularSection")
                         child_objects_el = saved_co
                         for node in nodes:
                             insert_before_element(ts_child_obj_el, node, ref_node, ts_attr_indent)
@@ -2680,8 +2984,7 @@ def modify_child_elements(modify_def, child_type):
 
                 elif change_prop == "modify":
                     if ts_child_obj_el is None:
-                        warn(f"TS '{elem_name}' has no ChildObjects, cannot modify attributes")
-                        continue
+                        die(f"TS '{elem_name}' has no ChildObjects, cannot modify attributes")
                     # Temporarily swap childObjectsEl and recurse
                     saved_child_obj_el = child_objects_el
                     child_objects_el = ts_child_obj_el
@@ -2700,6 +3003,8 @@ def modify_child_elements(modify_def, child_type):
                 if name_el is not None:
                     old_name = (name_el.text or "").strip()
                     new_name = str(change_value)
+                    if xml_tag == "Command" and new_name.lower() in reserved_command_names().get(obj_type, set()):
+                        die(f"meta-edit: имя команды '{new_name}' совпадает со стандартной командой объекта '{obj_type}'. Выберите другое имя.")
                     name_el.text = new_name
 
                     # Update Synonym if it was auto-generated
@@ -2717,7 +3022,8 @@ def modify_child_elements(modify_def, child_type):
                                 for gc in item_el:
                                     if localname(gc) == "content":
                                         current_syn = (gc.text or "").strip()
-                        if current_syn == old_synonym or not current_syn:
+                        # Без учёта регистра: авто-синоним «ИНН» против разбивки «Инн» (так в PS-мастере)
+                        if current_syn.lower() == old_synonym.lower() or not current_syn:
                             new_synonym = split_camel_case(new_name)
                             syn_indent = get_child_indent(props_el)
                             new_syn_xml = build_mltext_xml(syn_indent, "Synonym", new_synonym)
@@ -2846,11 +3152,7 @@ def modify_child_elements(modify_def, child_type):
                         scalar_el = gc
                         break
                 if scalar_el is not None:
-                    value_str = str(change_value)
-                    if isinstance(change_value, bool):
-                        value_str = "true" if change_value else "false"
-                    else:
-                        value_str = normalize_enum_value(change_prop, value_str)
+                    value_str = get_child_prop_value(xml_tag, change_prop, change_value)
                     # Clear children and set text
                     for ch in list(scalar_el):
                         scalar_el.remove(ch)
@@ -2862,11 +3164,7 @@ def modify_child_elements(modify_def, child_type):
                     if change_prop not in known_child_props:
                         print(f"meta-edit: modify: неизвестное свойство '{change_prop}' у {xml_tag} '{elem_name}' (опечатка?)", file=sys.stderr)
                         sys.exit(1)
-                    value_str = str(change_value)
-                    if isinstance(change_value, bool):
-                        value_str = "true" if change_value else "false"
-                    else:
-                        value_str = normalize_enum_value(change_prop, value_str)
+                    value_str = get_child_prop_value(xml_tag, change_prop, change_value)
                     new_nodes = import_fragment(f"<{change_prop}>{esc_xml_text(value_str)}</{change_prop}>")
                     if new_nodes:
                         insert_property_in_order(props_el, new_nodes[0], attr_prop_order, change_prop)
@@ -2879,8 +3177,7 @@ def process_modify(modify_def):
         child_type = resolve_child_type_key(raw_key)
 
         if not child_type:
-            warn(f"Unknown modify child type: {raw_key}")
-            continue
+            die(f"Unknown modify child type: {raw_key}")
 
         if child_type == "properties":
             modify_properties(value)
@@ -2935,13 +3232,18 @@ def normalize_md_object_ref(ref, default_root=None):
 
 # mdref — значения списка суть MDObjectRef-пути → прогоняем через normalize_md_object_ref.
 # root — корень для голого имени без точки.
+# types — у каких объектов свойство есть (Properties выгрузок ERP, БП, УТ, УНФ).
+# adopted — у каких заимствованных объектов расширение может менять свойство (8.3.27): прочие
+# списки платформа либо контролирует на равенство основной конфигурации (Owners, RegisteredDocuments —
+# расширение не применяется), либо молча выбрасывает при загрузке.
+ref_object_types = ["Catalog", "Document", "ChartOfAccounts", "ChartOfCalculationTypes", "ChartOfCharacteristicTypes", "ExchangePlan", "BusinessProcess", "Task"]
 complex_property_map = {
-    "Owners": {"tag": "xr:Item", "attr": 'xsi:type="xr:MDObjectRef"', "mdref": True, "root": "Catalog"},
-    "RegisterRecords": {"tag": "xr:Item", "attr": 'xsi:type="xr:MDObjectRef"', "mdref": True},
-    "BasedOn": {"tag": "xr:Item", "attr": 'xsi:type="xr:MDObjectRef"', "mdref": True},
-    "InputByString": {"tag": "xr:Field", "attr": None},
-    "DataLockFields": {"tag": "xr:Field", "attr": None, "expand": True},
-    "RegisteredDocuments": {"tag": "xr:Item", "attr": 'xsi:type="xr:MDObjectRef"', "mdref": True},
+    "Owners": {"tag": "xr:Item", "attr": 'xsi:type="xr:MDObjectRef"', "mdref": True, "root": "Catalog", "types": ["Catalog"]},
+    "RegisterRecords": {"tag": "xr:Item", "attr": 'xsi:type="xr:MDObjectRef"', "mdref": True, "types": ["Document", "Sequence"], "adopted": ["Document"]},
+    "BasedOn": {"tag": "xr:Item", "attr": 'xsi:type="xr:MDObjectRef"', "mdref": True, "types": ref_object_types},
+    "InputByString": {"tag": "xr:Field", "attr": None, "types": ref_object_types},
+    "DataLockFields": {"tag": "xr:Field", "attr": None, "expand": True, "types": ref_object_types},
+    "RegisteredDocuments": {"tag": "xr:Item", "attr": 'xsi:type="xr:MDObjectRef"', "mdref": True, "types": ["DocumentJournal"]},
 }
 
 # Известные свойства объекта (union по корпусу acc+erp 8.3.24) — allowlist для modify-property.
@@ -2975,6 +3277,20 @@ known_object_props = {
 }
 
 # Известные свойства дочерних элементов (union Attribute/Dimension/Resource) — allowlist default-ветки modify-child.
+# Ключи веток modify дочернего элемента в их написании. Стоят перед known_child_props: при канонизации
+# первый выигрывает, и Name уходит в ветку переименования name, а не в скалярную.
+child_modify_keys = [
+    "add", "remove", "modify", "name", "type", "synonym", "Format", "EditFormat", "ToolTip", "ChoiceForm", "MinValue",
+    "MaxValue", "LinkByType", "ChoiceParameterLinks", "ChoiceParameters", "FillValue",
+]
+
+# Свойства объекта типа LocalStringType (XSD MDClasses) — modify-property пишет их многоязычной строкой.
+local_string_object_props = {
+    'Synonym', 'ToolTip', 'Explanation', 'ObjectPresentation', 'ExtendedObjectPresentation', 'ListPresentation',
+    'ExtendedListPresentation', 'RecordPresentation', 'ExtendedRecordPresentation', 'ExtendedPresentation',
+    'Format', 'EditFormat',
+}
+
 known_child_props = {
     'AccountingFlag', 'Balance', 'BaseDimension', 'ChoiceFoldersAndItems', 'ChoiceForm', 'ChoiceHistoryOnInput',
     'ChoiceParameterLinks', 'ChoiceParameters', 'Comment', 'CreateOnInput', 'DataHistory', 'DenyIncompleteValues',
@@ -3147,7 +3463,7 @@ def build_choice_parameter_links_xml(indent, cpl):
             elif re.match(r'^(dontchange|неизменять|неменять|нет)$', low):
                 vc = 'DontChange'
             else:
-                vc = str(vc_raw)
+                vc = normalize_enum_value('ValueChange', str(vc_raw))
         parts.append(f"{indent}\t<xr:Link>")
         parts.append(f"{indent}\t\t<xr:Name>{esc_xml_text(str(name) if name is not None else '')}</xr:Name>")
         parts.append(f'{indent}\t\t<xr:DataPath xsi:type="xs:string">{esc_xml_text(str(dp) if dp is not None else "")}</xr:DataPath>')
@@ -3344,19 +3660,19 @@ def esc_xml_text(s):
 
 def get_fill_type_category(type_str):
     if not type_str:
-        return 'String'
+        return 'String'          # реквизит без типа → неквалифиц. строка
     if '+' in type_str:
-        return 'Other'
+        return 'Other'           # составной тип → nil-дефолт
     t = resolve_type_str(type_str)
     if re.match(r'^Boolean$', t):
         return 'Boolean'
-    if re.match(r'^String(\(|$)', t):
-        return 'String'
-    if re.match(r'^Number(\(|$)', t):
-        return 'Number'
-    if re.match(r'^(Date|DateTime)$', t):
-        return 'Date'
-    return 'Other'
+    prim = parse_primitive_type(t, 10, 0, 10)
+    if prim and not prim.get('error'):
+        if prim['kind'] != 'Date':
+            return prim['kind']
+        if prim['fractions'] != 'Time':
+            return 'Date'
+    return 'Other'               # ссылки, TypeSet, ValueStorage, … → nil-дефолт
 
 
 def expand_fill_short_ref(s, type_str):
@@ -3444,9 +3760,9 @@ def build_fill_value_explicit_xml(type_str, spec):
         return f'<FillValue xsi:type="xs:boolean">{"true" if spec else "false"}</FillValue>'
     if isinstance(spec, (int, float)):
         return f'<FillValue xsi:type="xs:decimal">{format_fill_num(spec)}</FillValue>'
-    if get_ch_el_prop(spec, ['nil']) is True:
+    if to_dsl_bool(get_ch_el_prop(spec, ['nil']), 'nil', False):
         return '<FillValue xsi:nil="true"/>'
-    if get_ch_el_prop(spec, ['emptyRef', 'пустаяссылка']) is True:
+    if to_dsl_bool(get_ch_el_prop(spec, ['emptyRef', 'пустаяссылка']), 'emptyRef', False):
         return '<FillValue xsi:type="xr:DesignTimeRef"/>'
     r = resolve_fill_value_spec(str(spec), type_str)
     if r['Text'] == '' and r['XsiType'] == 'xs:string':
@@ -3454,11 +3770,46 @@ def build_fill_value_explicit_xml(type_str, spec):
     return f'<FillValue xsi:type="{r["XsiType"]}">{esc_xml_text(r["Text"])}</FillValue>'
 
 
+# Прощающий ввод: ключ свойства в любом регистре сводим к каноническому имени из списка (первое
+# совпадение без учёта регистра). Дальше работаем только с ним — в XML уходит имя тега, а не
+# написание из входа. Неизвестное возвращается как есть — его отвергнет allowlist.
+def canonical_name(name, canon):
+    low = name.lower()
+    for c in canon:
+        if c.lower() == low:
+            return c
+    return name
+
+
 def find_property_element(prop_name):
     for child in properties_el:
         if localname(child) == prop_name:
             return child
     return None
+
+
+# Элемент свойства-списка. Свойство, которого у типа объекта нет, — ошибка (раньше на справочнике
+# add-registerRecord тихо не делал ничего). У заимствованного объекта расширения в Properties только
+# изменённые свойства, поэтому отсутствующий элемент при create создаём (в конец, как modify_properties);
+# у обычного объекта выгрузка содержит все свойства, и отсутствие элемента — ошибка.
+def get_list_property_element(prop_name, create):
+    map_entry = complex_property_map.get(prop_name)
+    if map_entry and obj_type not in map_entry["types"]:
+        die(f"Свойство '{prop_name}' не применимо к {obj_type}")
+    belonging = find_property_element("ObjectBelonging")
+    is_adopted = belonging is not None and (belonging.text or "") == "Adopted"
+    if is_adopted and obj_type not in (map_entry or {}).get("adopted", []):
+        die(f"Свойство '{prop_name}' заимствованного объекта {obj_type}.{obj_name} расширение не меняет — значение берётся из основной конфигурации")
+    prop_el = find_property_element(prop_name)
+    if prop_el is not None:
+        return prop_el
+    if not is_adopted:
+        die(f"В Properties объекта {obj_type}.{obj_name} нет элемента '{prop_name}' — файл не из выгрузки платформы?")
+    if not create:
+        return None
+    new_nodes = import_fragment(f"<{prop_name}/>")
+    insert_property_in_order(properties_el, new_nodes[0], None, prop_name)
+    return new_nodes[0]
 
 
 def get_complex_property_values(prop_el):
@@ -3473,17 +3824,13 @@ def add_complex_property_item(property_name, values):
 
     map_entry = complex_property_map.get(property_name)
     if not map_entry:
-        warn(f"Unknown complex property: {property_name}")
-        return
+        die(f"Unknown complex property: {property_name}")
     if map_entry.get("expand"):
         values = [expand_data_path(str(v)) for v in values]
     if map_entry.get("mdref"):
         values = [normalize_md_object_ref(str(v), map_entry.get("root")) for v in values]
 
-    prop_el = find_property_element(property_name)
-    if prop_el is None:
-        warn(f"Property element '{property_name}' not found in Properties")
-        return
+    prop_el = get_list_property_element(property_name, True)
 
     # Get existing values to check duplicates
     existing = get_complex_property_values(prop_el)
@@ -3523,7 +3870,7 @@ def remove_complex_property_item(property_name, values):
         values = [expand_data_path(str(v)) for v in values]
     if map_entry and map_entry.get("mdref"):
         values = [normalize_md_object_ref(str(v), map_entry.get("root")) for v in values]
-    prop_el = find_property_element(property_name)
+    prop_el = get_list_property_element(property_name, False)
     if prop_el is None:
         warn(f"Property element '{property_name}' not found in Properties")
         return
@@ -3551,16 +3898,15 @@ def set_complex_property(property_name, values):
 
     map_entry = complex_property_map.get(property_name)
     if not map_entry:
-        warn(f"Unknown complex property: {property_name}")
-        return
+        die(f"Unknown complex property: {property_name}")
     if map_entry.get("expand"):
         values = [expand_data_path(str(v)) for v in values]
     if map_entry.get("mdref"):
         values = [normalize_md_object_ref(str(v), map_entry.get("root")) for v in values]
 
-    prop_el = find_property_element(property_name)
+    # Пустой список на отсутствующем элементе: очищать нечего, пустой элемент не создаём
+    prop_el = get_list_property_element(property_name, len(values) > 0)
     if prop_el is None:
-        warn(f"Property element '{property_name}' not found in Properties")
         return
 
     indent = get_child_indent(properties_el)
@@ -3706,7 +4052,7 @@ def resolve_predef_item(val):
     has_desc = isinstance(val, dict) and ('description' in val or 'наименование' in val)
     desc_v = gv(val, ['description', 'наименование'])
     desc = str(desc_v) if has_desc else split_camel_case(name)
-    is_folder = gv(val, ['isFolder', 'группа']) is True
+    is_folder = to_dsl_bool(gv(val, ['isFolder', 'группа']), 'isFolder', False)
     subs = gv(val, ['childItems', 'подчиненные'])
     return {'name': name, 'code': code, 'desc': desc if desc is not None else '',
             'isFolder': is_folder, 'children': list(subs) if subs else []}
@@ -3747,14 +4093,15 @@ def add_predefined_items(items):
     path = get_predefined_path()
     item_list = items if isinstance(items, list) else [items]
     items_xml = ''.join(build_predef_item_xml('\t', it, code_type) for it in item_list)
-    if os.path.exists(path):
+    if path in pending_writes:
+        text = pending_writes[path].replace('</PredefinedData>', items_xml + '</PredefinedData>')
+    elif os.path.exists(path):
         # newline='' => без трансляции переводов строк: иначе CRLF молча схлопнется
         # в LF при чтении и файл будет переписан в LF (#44/#46/#47).
         with open(path, 'r', encoding='utf-8-sig', newline='') as f:
             text = f.read()
         text = text.replace('</PredefinedData>', items_xml + '</PredefinedData>')
     else:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
         hdr = ('<?xml version="1.0" encoding="UTF-8"?>\r\n<PredefinedData xmlns="http://v8.1c.ru/8.3/xcf/predef" '
                'xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
                'xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
@@ -3762,10 +4109,7 @@ def add_predefined_items(items):
         text = hdr + items_xml + '</PredefinedData>'
     # Без перевода строки в конце — канон #57. Срезаем в ОБЕИХ ветках: файл, созданный
     # прежней версией навыка, мог унести хвост, а PS-порт срезает безусловно.
-    text = text.rstrip('\r\n')
-    with open(path, 'wb') as f:
-        f.write(b'\xef\xbb\xbf')
-        f.write(text.encode('utf-8'))
+    pending_writes[path] = text.rstrip('\r\n')
     info(f"Added {len(item_list)} predefined item(s) -> {path}")
     add_count += len(item_list)
 
@@ -3919,8 +4263,7 @@ def main():
             continue
         op_key = resolve_operation_key(prop_name)
         if not op_key:
-            warn(f"Unknown operation: {prop_name}")
-            continue
+            die(f"Unknown operation: {prop_name}")
 
         if op_key == "add":
             process_add(prop_value)
@@ -3933,18 +4276,28 @@ def main():
     save_xml(xml_tree, resolved_path)
     info(f"Saved: {resolved_path}")
 
+    for pw_path, pw_text in pending_writes.items():
+        os.makedirs(os.path.dirname(pw_path), exist_ok=True)
+        with open(pw_path, "wb") as fh:
+            fh.write(b"\xef\xbb\xbf")
+            fh.write(pw_text.encode("utf-8"))
+
     # --- Auto-validate ---
     if not args.NoValidate:
+        # Внешняя обработка/отчёт — автономный объект, meta-validate его не знает (#108).
+        validate_skill = "epf-validate" if obj_type in ("ExternalDataProcessor", "ExternalReport") else "meta-validate"
         script_dir = os.path.dirname(os.path.abspath(__file__))
-        validate_script = os.path.normpath(os.path.join(script_dir, "..", "..", "meta-validate", "scripts", "meta-validate.py"))
+        validate_script = os.path.normpath(os.path.join(script_dir, "..", "..", validate_skill, "scripts", f"{validate_skill}.py"))
         if os.path.exists(validate_script):
             print()
-            print("--- Running meta-validate ---")
+            print(f"--- Running {validate_skill} ---")
             python_exe = sys.executable
+            # Буфер stdout сбросить до запуска: иначе вывод дочернего процесса обгоняет наш.
+            sys.stdout.flush()
             subprocess.run([python_exe, validate_script, "-ObjectPath", resolved_path])
         else:
             print()
-            print(f"[SKIP] meta-validate not found at: {validate_script}")
+            print(f"[SKIP] {validate_skill} not found at: {validate_script}")
 
     # --- Summary ---
     print()

@@ -1,4 +1,4 @@
-﻿# epf-add-form v1.1 - Add managed form to 1C processor
+# epf-add-form v1.1 - Add managed form to 1C processor
 # Source: https://github.com/Desko77/claude-code-skills-1c
 param(
 	[Parameter(Mandatory)]
@@ -23,7 +23,7 @@ function Detect-FormatVersion([string]$dir) {
 	while ($d) {
 		$cfgPath = Join-Path $d "Configuration.xml"
 		if (Test-Path $cfgPath) {
-			$head = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8).Substring(0, [Math]::Min(2000, (Get-Item $cfgPath).Length))
+			$head = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8); $head = $head.Substring(0, [Math]::Min(2000, $head.Length))
 			if ($head -match '<MetaDataObject[^>]+version="(\d+\.\d+)"') { return $Matches[1] }
 		}
 		$parent = Split-Path $d -Parent
