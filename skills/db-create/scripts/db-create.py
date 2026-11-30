@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# db-create v1.25 — Create 1C information base
+# db-create v1.26 — Create 1C information base
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -185,8 +185,8 @@ IBCMD_OWNED_KEYS = [
     "--import", "--export", "--apply", "--force", "--create-database",
     "--user", "--password",
 ]
-V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP"]
-IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd"]
+V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP", "/N"]
+IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd", "--user"]
 
 
 def arg_key_match(token, key):

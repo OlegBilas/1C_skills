@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# db-load-xml v1.41 — Load 1C configuration from XML files
+# db-load-xml v1.42 — Load 1C configuration from XML files
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -92,8 +92,8 @@ IBCMD_OWNED_KEYS = [
     "--import", "--export", "--apply", "--force", "--create-database",
     "--user", "--password",
 ]
-V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP", "/ConfigurationRepositoryP"]
-IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd"]
+V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP", "/N", "/ConfigurationRepositoryN", "/ConfigurationRepositoryP"]
+IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd", "--user"]
 
 
 # --- Запись базы в .v8-project.json ---
@@ -650,7 +650,7 @@ def find_silent_rejections(log_text):
     return found
 
 
-def run_apply_check(exe, conn_args, extension, extra_args):
+def run_apply_check(exe, conn_args, extension, extra_args, secure=False):
     """Постусловие применимости расширения: платформа отчитывается успехом и о расширении,
     которое не применит — отказ всплывает лениво, при первом вызове метода, записью в журнал
     регистрации.
@@ -679,7 +679,11 @@ def run_apply_check(exe, conn_args, extension, extra_args):
         out_file = os.path.join(temp_dir, "check_log.txt")
         a += ["/Out", f'"{out_file}"', "/DisableStartupDialogs"]
         a += [quote_if_needed(x) for x in extra_args]
-        r = run_v8(v8, a)
+        plan = build_platform_launch(v8, a, "1cv8", secure)
+        try:
+            r = run_v8(v8, plan["arguments"])
+        finally:
+            remove_platform_launch(plan)
         lines = []
         if os.path.isfile(out_file):
             with open(out_file, encoding="utf-8-sig", errors="replace") as f:
@@ -689,10 +693,10 @@ def run_apply_check(exe, conn_args, extension, extra_args):
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def apply_check_report(exe, conn_args, extension, extra_args):
+def apply_check_report(exe, conn_args, extension, extra_args, secure=False):
     """Проверить и напечатать. True, если платформа расширение не применит — вызывающий решает,
     поднимать ли код возврата (строгий режим)."""
-    ac = run_apply_check(exe, conn_args, extension, extra_args)
+    ac = run_apply_check(exe, conn_args, extension, extra_args, secure=secure)
     if ac["skipped"]:
         print(f"[note] applicability check skipped: {ac['reason']}")
         return False
@@ -760,16 +764,96 @@ def describe_exit(code):
     return ""
 
 
-def _redact(text, *secrets):
-    """Redact literal secret values (password, user) from a display string —
-    precise, never touches lookalike paths."""
-    # A secret with a quote reaches the command line doubled (quote_text), so both forms
-    # are redacted. Longest first: a shorter form replaced earlier could break a longer one
-    # that contains it and leave part of that secret visible.
-    forms = {f for s in secrets if s for f in (str(s), str(s).replace('"', '""'))}
-    for f in sorted(forms, key=len, reverse=True):
-        text = text.replace(f, "***")
-    return text
+
+
+def secure_command_line_enabled(args):
+    """Project option: pass the 1cv8 command line through a /@ file so the password never
+    reaches argv. databases[].secureCommandLine wins over the root key; only a JSON boolean
+    is accepted — bool("false") would be True, so strings and numbers are rejected."""
+    pf = _sg_find_v8project(os.getcwd())
+    if not pf:
+        return False
+    try:
+        with open(pf, encoding="utf-8-sig") as f:
+            proj = json.load(f)
+    except Exception as e:
+        print("Error: cannot parse %s: %s" % (pf, e))
+        sys.exit(1)
+    db = find_project_database(args)
+    if db is not None and "secureCommandLine" in db:
+        v = db["secureCommandLine"]
+        if isinstance(v, bool):
+            return v
+        print("Error: secureCommandLine in databases[] must be a JSON boolean (true/false), got: %r" % (v,))
+        sys.exit(1)
+    if "secureCommandLine" in proj:
+        v = proj["secureCommandLine"]
+        if isinstance(v, bool):
+            return v
+        print("Error: secureCommandLine in %s must be a JSON boolean (true/false), got: %r" % (pf, v))
+        sys.exit(1)
+    return False
+
+
+def build_platform_launch(platform_path, arguments, engine, secure):
+    """Launch plan: what to print, what to run, what to remove. Secure (1cv8 only): the whole
+    command goes into a one-line /@ file in a private temp dir; otherwise the arguments run as
+    is. The display is always a masked projection."""
+    projection = " ".join(format_args_for_display(arguments, engine))
+    if not secure:
+        return {"arguments": arguments, "display": projection,
+                "command_file": None, "projection": None}
+    if engine != "1cv8":
+        print("Error: secureCommandLine is supported for 1cv8 only (ibcmd has no parameter-file mode)")
+        sys.exit(1)
+    line = " ".join(arguments)
+    if not line:
+        print("Error: empty platform command")
+        sys.exit(1)
+    if "\r" in line or "\n" in line or "\0" in line:
+        print("Error: the platform command contains a line break or NUL; a /@ file is one line. "
+              "Disable secureCommandLine for this base.")
+        sys.exit(1)
+    # POSIX: only /tmp — the /@ path must be ASCII without spaces, otherwise the platform hangs.
+    base_dir = "/tmp" if os.name != "nt" else None
+    d = tempfile.mkdtemp(prefix="1c_secure_", dir=base_dir)
+    try:
+        if os.name == "nt":
+            user = os.environ.get("USERNAME", "")
+            # Только владелец: снимаем наследование, убираем SYSTEM, Администраторов и
+            # OWNER RIGHTS (по SID — имена локализованы) и выдаём доступ владельцу.
+            r = subprocess.run(["icacls", d, "/inheritance:r",
+                                "/grant:r", user + ":F",
+                                "/remove:g", "*S-1-5-18", "*S-1-5-32-544", "*S-1-3-4"],
+                               capture_output=True)
+            if r.returncode != 0:
+                raise RuntimeError("icacls failed: " + r.stderr.decode("cp866", "replace").strip())
+        elif not d.isascii() or " " in d:
+            raise RuntimeError("the /@ path must be ASCII without spaces: %s" % d)
+        file = os.path.join(d, "command.txt")
+        enc = "mbcs" if os.name == "nt" else "utf-8"
+        data = line.encode(enc)  # strict: a UnicodeEncodeError of the ANSI codepage is meaningful
+        fd = os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        with open(file, "rb") as f:
+            if f.read().decode(enc) != line:
+                raise RuntimeError("read-back differs from the command built")
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        hint = (" It is written in the system ANSI codepage on Windows, so a password, path "
+                "or comment outside it cannot be used." if os.name == "nt" else "")
+        print("Error: cannot prepare the /@ file: %s.%s Disable secureCommandLine for this base "
+              "or change the value." % (e, hint))
+        sys.exit(1)
+    token = '/@"%s"' % file if os.name == "nt" else "/@%s" % file
+    return {"arguments": [token], "display": token, "command_file": file,
+            "projection": projection}
+
+
+def remove_platform_launch(plan):
+    if plan and plan.get("command_file"):
+        shutil.rmtree(os.path.dirname(plan["command_file"]), ignore_errors=True)
 
 
 def main():
@@ -856,6 +940,12 @@ def main():
         print("Error: specify -InfoBasePath or -InfoBaseServer + -InfoBaseRef")
         sys.exit(1)
 
+    # --- Secure command line (opt-in, 1cv8 only) ---
+    secure = secure_command_line_enabled(args)
+    if secure and engine != "1cv8":
+        print("Error: secureCommandLine is supported for 1cv8 only (ibcmd has no parameter-file mode)")
+        sys.exit(1)
+
     # --- Validate config dir ---
     if not os.path.exists(args.ConfigDir):
         print(f"Error: config directory not found: {args.ConfigDir}")
@@ -920,7 +1010,7 @@ def main():
             arguments.append(f"--password={args.Password}")
         arguments.append(f"--data={ib_data}")
         arguments.extend(extra_args)
-        print(f"Running: ibcmd {_redact(' '.join(format_args_for_display(arguments, engine)), args.Password, args.UserName)}")
+        print(f"Running: ibcmd {' '.join(format_args_for_display(arguments, engine))}")
         result = run_ibcmd([v8path] + arguments, bool(args.UserName))
         if result.returncode != 0:
             print(f"Error loading configuration from files (code: {result.returncode}){describe_exit(result.returncode)}")
@@ -935,7 +1025,7 @@ def main():
                 apply_args.append(f"--password={args.Password}")
             apply_args.append(f"--data={ib_data}")
             apply_args.extend(extra_args)
-            print(f"Running: ibcmd {_redact(' '.join(format_args_for_display(apply_args, engine)), args.Password, args.UserName)}")
+            print(f"Running: ibcmd {' '.join(format_args_for_display(apply_args, engine))}")
             ar = run_ibcmd([v8path] + apply_args, bool(args.UserName))
             exit_code = ar.returncode
             if exit_code == 0:
@@ -951,7 +1041,7 @@ def main():
                 ac_conn.append('/N' + quote_text(args.UserName))
             if args.Password:
                 ac_conn.append('/P' + quote_text(args.Password))
-            if apply_check_report(v8path, ac_conn, args.Extension, []) and args.StrictLog:
+            if apply_check_report(v8path, ac_conn, args.Extension, [], secure=secure) and args.StrictLog:
                 exit_code = 1
 
         sys.exit(exit_code)
@@ -1042,8 +1132,14 @@ def main():
         arguments.extend(quote_if_needed(a) for a in extra_args)
 
         # --- Execute ---
-        print(f"Running: 1cv8.exe {_redact(' '.join(format_args_for_display(arguments, engine)), args.Password, args.UserName, repo['password'])}")
-        result = run_v8(v8path, arguments)
+        plan = build_platform_launch(v8path, arguments, engine, secure)
+        print(f"Running: 1cv8.exe {plan['display']}")
+        if plan["command_file"]:
+            print(f"Command: {plan['projection']}")
+        try:
+            result = run_v8(v8path, plan["arguments"])
+        finally:
+            remove_platform_launch(plan)
         exit_code = result.returncode
 
         # --- Read log ---
@@ -1097,7 +1193,7 @@ def main():
         # Расширение могло загрузиться «успешно» и остаться неприменимым — спрашиваем платформу.
         if (exit_code == 0 and (args.Extension or args.AllExtensions)
                 and apply_check_enabled(args.NoApplyCheck)):
-            if apply_check_report(v8path, conn_args, args.Extension, extra_args) and args.StrictLog:
+            if apply_check_report(v8path, conn_args, args.Extension, extra_args, secure=secure) and args.StrictLog:
                 exit_code = 1
 
         sys.exit(exit_code)
